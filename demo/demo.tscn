@@ -16,13 +16,17 @@ sky_material = SubResource("sky_mat")
 background_mode = 2
 sky = SubResource("sky")
 ambient_light_source = 3
-ambient_light_sky_contribution = 0.45
-ambient_light_energy = 0.4
-tonemap_mode = 2
-tonemap_white = 6.0
+ambient_light_sky_contribution = 0.65
+ambient_light_energy = 0.24
+tonemap_mode = 4
+tonemap_exposure = 1.06
+tonemap_white = 6.5
 glow_enabled = true
-glow_intensity = 0.25
-glow_bloom = 0.03
+glow_normalized = true
+glow_intensity = 0.35
+glow_bloom = 0.04
+glow_blend_mode = 1
+glow_hdr_threshold = 1.15
 
 [sub_resource type="StandardMaterial3D" id="mat_floor"]
 albedo_color = Color(0.55, 0.54, 0.52, 1)

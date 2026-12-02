@@ -16,7 +16,7 @@ public partial class DemoController : Node3D
 	[Export] public Node3D SpinningCube;
 	[Export] public Label HudLabel;
 
-	RayTracedCompositorEffect _rt;
+	RayTracedEffects _rt;
 	bool _looking;
 	float _yaw;
 	float _pitch;
@@ -32,7 +32,7 @@ public partial class DemoController : Node3D
 		{
 			foreach (var eff in WorldEnv.Compositor.CompositorEffects)
 			{
-				if (eff is RayTracedCompositorEffect rt)
+				if (eff is RayTracedEffects rt)
 				{
 					_rt = rt;
 					break;
@@ -43,7 +43,7 @@ public partial class DemoController : Node3D
 
 	public override void _ExitTree()
 	{
-		RayTracedCompositorEffect.ReleaseAll();
+		RayTracedEffects.ReleaseAll();
 		RayTraceScene.Shared.Invalidate();
 	}
 
@@ -74,16 +74,17 @@ public partial class DemoController : Node3D
 
 		if (HudLabel != null)
 		{
-			string dbg = (RayTracedCompositorEffect.RuntimeDebugOverride ?? _rt?.Debug ?? RayTracedCompositorEffect.DebugMode.Final).ToString();
+			string dbg = (RayTracedEffects.RuntimeDebugOverride ?? _rt?.Debug ?? RayTracedEffects.DebugMode.Final).ToString();
 			string pat = _rt != null ? _rt.TracePattern.ToString() : "-";
 			string sh = _rt != null && _rt.PixelPerfectShadows ? "Pixel-Perfect" : "Soft Penumbra";
 			int giB = _rt?.GiBounces ?? 1;
 			int rfB = _rt?.ReflectionBounces ?? 1;
-			string state = RayTracedCompositorEffect.LastFrameActive ? "ON" : "OFF";
+			float rScale = _rt?.ResolutionScale ?? 1.0f;
+			string state = RayTracedEffects.LastFrameActive ? "ON" : "OFF";
 			HudLabel.Text =
-				$"GPU BVH Ray Tracing: {state}  |  {Engine.GetFramesPerSecond()} FPS  |  BVH: {RayTraceScene.Shared.InstanceCount} inst / {RayTraceScene.Shared.TriangleCount} tris\n" +
+				$"GPU BVH Ray Tracing: {state}  |  {Engine.GetFramesPerSecond()} FPS  |  Res: {Mathf.RoundToInt(rScale * 100)}%  |  BVH: {RayTraceScene.Shared.InstanceCount} inst / {RayTraceScene.Shared.TriangleCount} tris\n" +
 				$"Pattern: {pat}  |  Shadows: {sh}  |  GI Bounces: {giB}  |  Refl Bounces: {rfB}  |  View: {dbg}\n" +
-				"[RMB+WASD] Fly   [F7] Toggle RT   [F8] Debug/Split   [1-5] Pattern   [P] Shadow Mode   [G/R] Bounces   [F] Flashlight";
+				"[RMB+WASD] Fly   [F7] Toggle RT   [F8] Debug/Split   [1-5] Pattern   [[- / ]]] Res Scale   [P] Shadows   [G/R] Bounces   [F] Flashlight";
 		}
 	}
 
@@ -105,18 +106,20 @@ public partial class DemoController : Node3D
 			switch (k.Keycode)
 			{
 				case Key.F7:
-					RayTracedCompositorEffect.GlobalEnabled = !RayTracedCompositorEffect.GlobalEnabled;
+					RayTracedEffects.GlobalEnabled = !RayTracedEffects.GlobalEnabled;
 					break;
 				case Key.F8:
-					var cur = RayTracedCompositorEffect.RuntimeDebugOverride ?? _rt?.Debug ?? RayTracedCompositorEffect.DebugMode.Final;
-					var next = (RayTracedCompositorEffect.DebugMode)(((int)cur + 1) % 7);
-					RayTracedCompositorEffect.RuntimeDebugOverride = next == RayTracedCompositorEffect.DebugMode.Final ? null : next;
+					var cur = RayTracedEffects.RuntimeDebugOverride ?? _rt?.Debug ?? RayTracedEffects.DebugMode.Final;
+					var next = (RayTracedEffects.DebugMode)(((int)cur + 1) % 7);
+					RayTracedEffects.RuntimeDebugOverride = next == RayTracedEffects.DebugMode.Final ? null : next;
 					break;
-				case Key.Key1: if (_rt != null) _rt.TracePattern = RayTracedCompositorEffect.TracePatternMode.Full; break;
-				case Key.Key2: if (_rt != null) _rt.TracePattern = RayTracedCompositorEffect.TracePatternMode.Checkerboard2x; break;
-				case Key.Key3: if (_rt != null) _rt.TracePattern = RayTracedCompositorEffect.TracePatternMode.InterlacedHorizontal; break;
-				case Key.Key4: if (_rt != null) _rt.TracePattern = RayTracedCompositorEffect.TracePatternMode.InterlacedVertical; break;
-				case Key.Key5: if (_rt != null) _rt.TracePattern = RayTracedCompositorEffect.TracePatternMode.Quarter2x2; break;
+				case Key.Key1: if (_rt != null) _rt.TracePattern = RayTracedEffects.TracePatternMode.Full; break;
+				case Key.Key2: if (_rt != null) _rt.TracePattern = RayTracedEffects.TracePatternMode.Checkerboard2x; break;
+				case Key.Key3: if (_rt != null) _rt.TracePattern = RayTracedEffects.TracePatternMode.InterlacedHorizontal; break;
+				case Key.Key4: if (_rt != null) _rt.TracePattern = RayTracedEffects.TracePatternMode.InterlacedVertical; break;
+				case Key.Key5: if (_rt != null) _rt.TracePattern = RayTracedEffects.TracePatternMode.Quarter2x2; break;
+				case Key.Bracketleft: if (_rt != null) _rt.ResolutionScale = Mathf.Clamp(_rt.ResolutionScale - 0.1f, 0.1f, 1.0f); break;
+				case Key.Bracketright: if (_rt != null) _rt.ResolutionScale = Mathf.Clamp(_rt.ResolutionScale + 0.1f, 0.1f, 1.0f); break;
 				case Key.P: if (_rt != null) _rt.PixelPerfectShadows = !_rt.PixelPerfectShadows; break;
 				case Key.G: if (_rt != null) _rt.GiBounces = (_rt.GiBounces % 4) + 1; break;
 				case Key.R: if (_rt != null) _rt.ReflectionBounces = (_rt.ReflectionBounces % 4) + 1; break;

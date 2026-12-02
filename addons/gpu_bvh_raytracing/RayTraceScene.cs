@@ -6,12 +6,16 @@ using Godot;
 namespace GpuBvhRayTracing;
 
 /// <summary>
-/// Builds and maintains a 2-level 8-bin SAH GPU BVH (BLAS per unique Mesh + dynamic TLAS over visible instances)
-/// plus active scene lights for <see cref="RayTracedCompositorEffect"/>.
-/// Zero-dependency standalone implementation for vanilla Godot 4 Forward+.
+/// Builds and maintains a 2-level GPU BVH (BLAS per unique Mesh + dynamic TLAS over visible instances),
+/// a GPU Texture2DArray Material Atlas + per-triangle UV/material buffer, active scene lights (with full RGB color),
+/// and sky/fog parameters for <see cref="RayTracedEffects"/>.
+/// Runs in vanilla Godot 4.8 Forward+ with zero custom engine forks.
 /// </summary>
 public sealed class RayTraceScene
 {
+	public const int MatAtlasSize = 128;
+	public const int MaxMatAtlasLayers = 128;
+
 	// GPU structs (std430 aligned, 16-byte multiples)
 	[StructLayout(LayoutKind.Sequential)]
 	public struct GpuBvhNode // 32 bytes
@@ -23,11 +27,21 @@ public sealed class RayTraceScene
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
-	public struct GpuTriangle // 48 bytes (Möller-Trumbore ready: v0, e1=v1-v0, e2=v2-v0 + surface color in w channels)
+	public struct GpuTriangle // 48 bytes (Möller-Trumbore hot path: v0, e1=v1-v0, e2=v2-v0 + base linear tint in w)
 	{
 		public float V0X, V0Y, V0Z, ColR;
 		public float E1X, E1Y, E1Z, ColG;
 		public float E2X, E2Y, E2Z, ColB;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	public struct GpuTriMat // 48 bytes (read ONCE after BVH closest hit; zero cost inside BVH traversal!)
+	{
+		// Normal textured/solid: U0,V0,U1,V1 = scaled vertex UVs; U2,V2 = vertex 2 UV; Layer >= 0 (0=white, >=1=atlas layer)
+		// Procedural graybox:    Layer < 0 (-tileSize); U0,V0,U1 = linear grout color RGB; V1 = lineWidth
+		public float U0, V0, U1, V1;
+		public float U2, V2, Layer, Rough;
+		public float EmR, EmG, EmB, Metal;
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
@@ -47,14 +61,26 @@ public sealed class RayTraceScene
 	public struct GpuLight // 48 bytes
 	{
 		public float PosX, PosY, PosZ, Range;       // world pos + range (m)
-		public float DirX, DirY, DirZ, CosOuter;    // spot: forward dir + cos(outer angle); omni: CosOuter = -2
-		public float Lumens, Pad0, Pad1, Radius;    // Lumens = physical intensity (lm), Radius = area light radius (m)
+		public float DirX, DirY, DirZ, CosOuter;    // spot: forward dir + cos(outer); omni: CosOuter = -2
+		public float ColR, ColG, ColB, Radius;      // RGB = linear_color * lumens; Radius > 0 = casts RT shadows, < 0 = bounce/refl illumination only
 	}
 
 	struct BlasInfo
 	{
 		public uint RootNode;
 		public Aabb LocalBounds;
+	}
+
+	struct MatData
+	{
+		public Color BaseTintLin;
+		public Color EmissionLin;
+		public float Layer;       // 0 = untextured, >= 1 = Texture2DArray layer, < 0 = procedural graybox (-tileSize)
+		public float Roughness;
+		public float Metallic;
+		public Vector2 UvScale;
+		public Color GroutLin;
+		public float GroutWidth;
 	}
 
 	sealed class TrackedInstance
@@ -77,6 +103,8 @@ public sealed class RayTraceScene
 	// CPU-side flat buffers ready for GPU upload
 	GpuBvhNode[] _blasNodes = Array.Empty<GpuBvhNode>();
 	GpuTriangle[] _triangles = Array.Empty<GpuTriangle>();
+	GpuTriMat[] _triMats = Array.Empty<GpuTriMat>();
+	byte[][] _atlasLayers = Array.Empty<byte[]>();
 	GpuBvhNode[] _tlasNodes = Array.Empty<GpuBvhNode>();
 	GpuInstance[] _gpuInstances = Array.Empty<GpuInstance>();
 	readonly GpuLight[] _gpuLights = new GpuLight[8];
@@ -87,7 +115,10 @@ public sealed class RayTraceScene
 	int _lightCount;
 	bool _hasSun;
 	Vector3 _sunDir = new(0.4f, 0.8f, 0.4f);
+	Color _sunColor = Colors.White;
 	float _sunIntensity;
+	Color _skyTopColor = new(0.26f, 0.44f, 0.72f);
+	Color _skyHorizonColor = new(0.76f, 0.72f, 0.66f);
 	bool _fogEnabled;
 	int _fogMode;
 	float _fogDensity;
@@ -98,14 +129,35 @@ public sealed class RayTraceScene
 	float _volFogDensity;
 	float _volFogLength = 64f;
 	bool _dirtyScene = true;
+	Vector3 _activeCamPos;
+	bool _hasActiveCamPos;
 
 	// Scratch buffers for fast per-frame TLAS rebuild
 	int[] _tlasIndices = Array.Empty<int>();
 	Vector3[] _tlasCentroids = Array.Empty<Vector3>();
 
+	static readonly bool UsePhysicalLightUnits = ProjectSettings.GetSetting("rendering/lights_and_shadows/use_physical_light_units", false).AsBool();
+
+	static float GetSunLux(DirectionalLight3D dl) =>
+		UsePhysicalLightUnits ? dl.LightIntensityLux * dl.LightEnergy : dl.LightEnergy * 1000f;
+
+	static float GetLocalLumens(Light3D l) =>
+		UsePhysicalLightUnits ? l.LightIntensityLumens * l.LightEnergy : l.LightEnergy * 450f;
+
 	public int InstanceCount { get; private set; }
 	public int TriangleCount { get; private set; }
+	public int AtlasLayerCount { get; private set; }
 	ulong _lastEditorRefreshMs;
+
+	/// <summary>Updates the active 3D viewport camera position (works in both Editor and Gameplay) so nearby lights are always prioritized.</summary>
+	public void SetActiveCameraPosition(Vector3 camPos)
+	{
+		lock (_lock)
+		{
+			_activeCamPos = camPos;
+			_hasActiveCamPos = true;
+		}
+	}
 
 	public void Invalidate()
 	{
@@ -118,21 +170,11 @@ public sealed class RayTraceScene
 			_blasCache.Clear();
 			InstanceCount = 0;
 			TriangleCount = 0;
+			AtlasLayerCount = 0;
 		}
 	}
 
-	/// <summary>Automatically syncs the BVH from the active SceneTree (works in both Godot Editor and Runtime without an autoload).</summary>
-	public void UpdateFromActiveTree()
-	{
-		var tree = Engine.GetMainLoop() as SceneTree;
-		if (tree == null) return;
-		if (Engine.IsEditorHint())
-			UpdateFromEditor();
-		else
-			UpdateFromTree(tree);
-	}
-
-	/// <summary>Called in Godot Editor mode so RayTracedCompositorEffect renders live inside the 3D Editor viewport.</summary>
+	/// <summary>Called in Godot Editor mode so RayTracedEffects renders live inside the 3D Editor viewport.</summary>
 	public void UpdateFromEditor()
 	{
 		if (!Engine.IsEditorHint()) return;
@@ -157,7 +199,7 @@ public sealed class RayTraceScene
 		RefreshLights(root);
 	}
 
-	/// <summary>Called on the main thread each frame (from Process or SceneTree) to keep BVH & lights synced.</summary>
+	/// <summary>Called on the main thread each frame (from Process or SceneTree) to keep BVH &amp; lights synced.</summary>
 	public void UpdateFromTree(SceneTree tree)
 	{
 		if (tree == null) return;
@@ -178,14 +220,24 @@ public sealed class RayTraceScene
 		RefreshLights(root);
 	}
 
+	static byte[] CreateSolidWhiteLayer()
+	{
+		var data = new byte[MatAtlasSize * MatAtlasSize * 4];
+		Array.Fill(data, (byte)255);
+		return data;
+	}
+
 	void BuildScene(Node root)
 	{
 		var sw = System.Diagnostics.Stopwatch.StartNew();
 		var blasNodeList = new List<GpuBvhNode>(16384);
 		var triList = new List<GpuTriangle>(32768);
+		var triMatList = new List<GpuTriMat>(32768);
 		var newInstances = new List<TrackedInstance>(256);
 		var newLights = new List<Light3D>(32);
 		var blasMap = new Dictionary<ulong, BlasInfo>();
+		var atlasLayers = new List<byte[]> { CreateSolidWhiteLayer() };
+		var texLayerMap = new Dictionary<ulong, int>();
 		bool anyCsgPending = false;
 
 		var stack = new Stack<Node>();
@@ -195,7 +247,7 @@ public sealed class RayTraceScene
 			var n = stack.Pop();
 			if (n == null || !GodotObject.IsInstanceValid(n)) continue;
 
-			// Skip camera children (first-person viewmodels shouldn't shadow the world; lights under camera are collected separately)
+			// Skip camera children (first-person held viewmodels shouldn't shadow the world)
 			if (n is Camera3D) continue;
 
 			if (n is Light3D light)
@@ -207,7 +259,7 @@ public sealed class RayTraceScene
 				var meshes = csg.GetMeshes();
 				if (meshes.Count >= 2 && meshes[1].AsGodotObject() is Mesh csgMesh)
 				{
-					var blas = GetOrBuildBlas(csgMesh, null, blasMap, blasNodeList, triList, maxTris: 24000);
+					var blas = GetOrBuildBlas(csgMesh, null, blasMap, texLayerMap, atlasLayers, blasNodeList, triList, triMatList, maxTris: 24000);
 					if (blas.RootNode != uint.MaxValue)
 					{
 						newInstances.Add(new TrackedInstance
@@ -225,17 +277,15 @@ public sealed class RayTraceScene
 				{
 					anyCsgPending = true;
 				}
-				// Still descend for non-CSG children (lights, triggers, etc.)
 				foreach (var c in csg.GetChildren())
 					if (c is not CsgShape3D) stack.Push(c);
 				continue;
 			}
 			else if (n is MeshInstance3D mi && mi.Mesh != null && mi.CastShadow != GeometryInstance3D.ShadowCastingSetting.Off)
 			{
-				// Skip highlight-only / hidden helper meshes
 				if ((mi.Layers & 1u) != 0)
 				{
-					var blas = GetOrBuildBlas(mi.Mesh, mi, blasMap, blasNodeList, triList, maxTris: 24000);
+					var blas = GetOrBuildBlas(mi.Mesh, mi, blasMap, texLayerMap, atlasLayers, blasNodeList, triList, triMatList, maxTris: 24000);
 					if (blas.RootNode != uint.MaxValue)
 					{
 						newInstances.Add(new TrackedInstance
@@ -258,7 +308,10 @@ public sealed class RayTraceScene
 		if (blasNodeList.Count == 0)
 			blasNodeList.Add(new GpuBvhNode());
 		if (triList.Count == 0)
+		{
 			triList.Add(new GpuTriangle());
+			triMatList.Add(new GpuTriMat());
+		}
 
 		lock (_lock)
 		{
@@ -270,96 +323,223 @@ public sealed class RayTraceScene
 			foreach (var kv in blasMap) _blasCache[kv.Key] = kv.Value;
 			_blasNodes = blasNodeList.ToArray();
 			_triangles = triList.ToArray();
+			_triMats = triMatList.ToArray();
+			_atlasLayers = atlasLayers.ToArray();
 			InstanceCount = newInstances.Count;
 			TriangleCount = triList.Count;
+			AtlasLayerCount = atlasLayers.Count;
 			_staticVersion++;
 			RebuildTlasLocked();
 		}
 
 		sw.Stop();
 		if (anyCsgPending) _dirtyScene = true;
-		GD.Print($"[RayTraceScene] Built BVH: {newInstances.Count} instances, {blasMap.Count} BLASes, {triList.Count} tris, {blasNodeList.Count} nodes in {sw.ElapsedMilliseconds} ms");
+		GD.Print($"[RayTraceScene] Built BVH: {newInstances.Count} instances, {blasMap.Count} BLASes, {triList.Count} tris, {blasNodeList.Count} nodes, {atlasLayers.Count} mat-atlas layers in {sw.ElapsedMilliseconds} ms");
 	}
 
 	static bool IsDynamicNode(Node n)
 	{
 		for (Node cur = n; cur != null; cur = cur.GetParent())
 		{
-			if (cur is RigidBody3D or AnimatableBody3D or CharacterBody3D || cur.IsInGroup("rt_dynamic"))
+			if (cur is RigidBody3D or AnimatableBody3D or CharacterBody3D or Skeleton3D or AnimationPlayer)
 				return true;
 		}
 		return false;
 	}
 
-	static Color ExtractMaterialBounceColor(Material mat)
+	static Material SafeGetSurfaceMaterial(Mesh mesh, MeshInstance3D ownerMi, int surfIdx)
 	{
-		if (mat == null) return new Color(0.36f, 0.34f, 0.32f);
+		if (ownerMi != null)
+		{
+			if (ownerMi.MaterialOverride != null) return ownerMi.MaterialOverride;
+			if (surfIdx >= 0 && surfIdx < ownerMi.GetSurfaceOverrideMaterialCount())
+			{
+				var ov = ownerMi.GetSurfaceOverrideMaterial(surfIdx);
+				if (ov != null) return ov;
+			}
+		}
+		return surfIdx >= 0 && surfIdx < mesh.GetSurfaceCount() ? mesh.SurfaceGetMaterial(surfIdx) : null;
+	}
+
+	static Color SrgbToLinear(Color c) => new(
+		Mathf.Pow(Mathf.Clamp(c.R, 0f, 1f), 2.2f),
+		Mathf.Pow(Mathf.Clamp(c.G, 0f, 1f), 2.2f),
+		Mathf.Pow(Mathf.Clamp(c.B, 0f, 1f), 2.2f),
+		1f);
+
+	static int GetOrAddAtlasLayer(Texture2D tex, Dictionary<ulong, int> texLayerMap, List<byte[]> atlasLayers)
+	{
+		if (tex == null) return 0;
+		ulong tid = tex.GetInstanceId();
+		if (texLayerMap.TryGetValue(tid, out int existing)) return existing;
+		if (atlasLayers.Count >= MaxMatAtlasLayers) return 0;
+
+		var img = tex.GetImage();
+		if (img == null || img.IsEmpty())
+		{
+			texLayerMap[tid] = 0;
+			return 0;
+		}
+
+		img = (Image)img.Duplicate();
+		if (img.IsCompressed())
+		{
+			if (img.Decompress() != Error.Ok)
+			{
+				texLayerMap[tid] = 0;
+				return 0;
+			}
+		}
+		if (img.GetFormat() != Image.Format.Rgba8)
+			img.Convert(Image.Format.Rgba8);
+		if (img.GetWidth() != MatAtlasSize || img.GetHeight() != MatAtlasSize)
+			img.Resize(MatAtlasSize, MatAtlasSize, Image.Interpolation.Bilinear);
+
+		byte[] raw = img.GetData();
+		int expected = MatAtlasSize * MatAtlasSize * 4;
+		if (raw == null || raw.Length < expected)
+		{
+			texLayerMap[tid] = 0;
+			return 0;
+		}
+		if (raw.Length > expected)
+		{
+			var trimmed = new byte[expected];
+			Buffer.BlockCopy(raw, 0, trimmed, 0, expected);
+			raw = trimmed;
+		}
+
+		int layer = atlasLayers.Count;
+		atlasLayers.Add(raw);
+		texLayerMap[tid] = layer;
+		return layer;
+	}
+
+	static MatData ExtractMaterialData(Material mat, Dictionary<ulong, int> texLayerMap, List<byte[]> atlasLayers)
+	{
+		var d = new MatData
+		{
+			BaseTintLin = SrgbToLinear(new Color(0.55f, 0.53f, 0.50f)),
+			EmissionLin = Colors.Black,
+			Layer = 0f,
+			Roughness = 0.8f,
+			Metallic = 0f,
+			UvScale = Vector2.One,
+			GroutLin = Colors.White,
+			GroutWidth = 0.035f,
+		};
+		if (mat == null) return d;
+
+		Texture2D tex = null;
+		Color albedoSrgb = new(0.55f, 0.53f, 0.50f);
+
 		if (mat is ShaderMaterial sm)
 		{
-			Color baseCol = new(0.38f, 0.35f, 0.32f);
 			var tc = sm.GetShaderParameter("tile_color");
 			if (tc.VariantType == Variant.Type.Color)
 			{
-				baseCol = tc.AsColor();
+				albedoSrgb = tc.AsColor();
+				var lc = sm.GetShaderParameter("line_color");
+				Color lineSrgb = lc.VariantType == Variant.Type.Color ? lc.AsColor() : new Color(0.93f, 0.89f, 0.84f);
+				var ts = sm.GetShaderParameter("tile_size");
+				float tileSize = ts.VariantType is Variant.Type.Float or Variant.Type.Int ? Mathf.Clamp(ts.AsSingle(), 0.1f, 8.0f) : 1.0f;
+				var lw = sm.GetShaderParameter("line_width");
+				float lineWidth = lw.VariantType is Variant.Type.Float or Variant.Type.Int ? Mathf.Clamp(lw.AsSingle(), 0.0f, 0.3f) : 0.035f;
+				var rgh = sm.GetShaderParameter("roughness");
+				if (rgh.VariantType is Variant.Type.Float or Variant.Type.Int) d.Roughness = Mathf.Clamp(rgh.AsSingle(), 0.02f, 1.0f);
+
+				d.BaseTintLin = SrgbToLinear(albedoSrgb);
+				d.GroutLin = SrgbToLinear(lineSrgb);
+				d.GroutWidth = lineWidth;
+				d.Layer = -tileSize; // Negative layer encodes procedural world-space tile+grout in shader!
+				return d;
 			}
-			else
-			{
-				var alb = sm.GetShaderParameter("albedo");
-				if (alb.VariantType == Variant.Type.Color)
-					baseCol = alb.AsColor();
-				// If textured with default white albedo, keep a realistic mid-tone bounce
-				var tex = sm.GetShaderParameter("albedo_tex");
-				if (tex.VariantType == Variant.Type.Object && tex.AsGodotObject() is Texture2D && baseCol.R > 0.9f && baseCol.G > 0.9f && baseCol.B > 0.9f)
-					baseCol = new Color(0.45f, 0.42f, 0.38f);
-			}
-			// Convert sRGB albedo to linear first
-			float r = Mathf.Pow(Mathf.Clamp(baseCol.R, 0f, 1f), 2.0f);
-			float g = Mathf.Pow(Mathf.Clamp(baseCol.G, 0f, 1f), 2.0f);
-			float b = Mathf.Pow(Mathf.Clamp(baseCol.B, 0f, 1f), 2.0f);
+
+			var alb = sm.GetShaderParameter("albedo");
+			albedoSrgb = alb.VariantType == Variant.Type.Color ? alb.AsColor() : Colors.White;
+			var tv = sm.GetShaderParameter("albedo_tex");
+			if (tv.VariantType == Variant.Type.Object) tex = tv.AsGodotObject() as Texture2D;
+			var uvs = sm.GetShaderParameter("uv_scale");
+			if (uvs.VariantType == Variant.Type.Vector2) d.UvScale = uvs.AsVector2();
+			var rgh2 = sm.GetShaderParameter("roughness");
+			if (rgh2.VariantType is Variant.Type.Float or Variant.Type.Int) d.Roughness = Mathf.Clamp(rgh2.AsSingle(), 0.02f, 1.0f);
+			var met = sm.GetShaderParameter("metallic");
+			if (met.VariantType is Variant.Type.Float or Variant.Type.Int) d.Metallic = Mathf.Clamp(met.AsSingle(), 0.0f, 1.0f);
+
 			var em = sm.GetShaderParameter("emission");
 			if (em.VariantType == Variant.Type.Color)
 			{
 				var emCol = em.AsColor();
 				var ee = sm.GetShaderParameter("emission_energy");
-				float energy = ee.VariantType is Variant.Type.Float or Variant.Type.Int ? Mathf.Clamp(ee.AsSingle(), 0f, 2.5f) : 1f;
+				float energy = ee.VariantType is Variant.Type.Float or Variant.Type.Int ? Mathf.Clamp(ee.AsSingle(), 0f, 4.0f) : 1f;
 				if (emCol.R + emCol.G + emCol.B > 0.01f)
 				{
-					r += Mathf.Clamp(emCol.R * energy * 0.5f, 0f, 1.5f);
-					g += Mathf.Clamp(emCol.G * energy * 0.5f, 0f, 1.5f);
-					b += Mathf.Clamp(emCol.B * energy * 0.5f, 0f, 1.5f);
+					var el = SrgbToLinear(emCol);
+					d.EmissionLin = new Color(
+						Mathf.Clamp(el.R * energy * 0.75f, 0f, 3.0f),
+						Mathf.Clamp(el.G * energy * 0.75f, 0f, 3.0f),
+						Mathf.Clamp(el.B * energy * 0.75f, 0f, 3.0f));
 				}
 			}
-			return new Color(Mathf.Min(r, 2.0f), Mathf.Min(g, 2.0f), Mathf.Min(b, 2.0f));
 		}
-		if (mat is BaseMaterial3D bm)
+		else if (mat is BaseMaterial3D bm)
 		{
-			var c = bm.AlbedoColor;
-			float r = Mathf.Pow(Mathf.Clamp(c.R, 0f, 1f), 2.0f);
-			float g = Mathf.Pow(Mathf.Clamp(c.G, 0f, 1f), 2.0f);
-			float b = Mathf.Pow(Mathf.Clamp(c.B, 0f, 1f), 2.0f);
+			albedoSrgb = bm.AlbedoColor;
+			tex = bm.AlbedoTexture;
+			d.UvScale = new Vector2(bm.Uv1Scale.X, bm.Uv1Scale.Y);
+			d.Roughness = Mathf.Clamp(bm.Roughness, 0.02f, 1.0f);
+			d.Metallic = Mathf.Clamp(bm.Metallic, 0.0f, 1.0f);
 			if (bm.EmissionEnabled)
 			{
-				float energy = Mathf.Clamp(bm.EmissionEnergyMultiplier, 0f, 2.5f);
-				r += Mathf.Clamp(bm.Emission.R * energy * 0.5f, 0f, 1.5f);
-				g += Mathf.Clamp(bm.Emission.G * energy * 0.5f, 0f, 1.5f);
-				b += Mathf.Clamp(bm.Emission.B * energy * 0.5f, 0f, 1.5f);
+				float energy = Mathf.Clamp(bm.EmissionEnergyMultiplier, 0f, 4.0f);
+				var el = SrgbToLinear(bm.Emission);
+				d.EmissionLin = new Color(
+					Mathf.Clamp(el.R * energy * 0.75f, 0f, 3.0f),
+					Mathf.Clamp(el.G * energy * 0.75f, 0f, 3.0f),
+					Mathf.Clamp(el.B * energy * 0.75f, 0f, 3.0f));
 			}
-			return new Color(Mathf.Min(r, 2.0f), Mathf.Min(g, 2.0f), Mathf.Min(b, 2.0f));
 		}
-		return new Color(0.36f, 0.34f, 0.32f);
+
+		d.BaseTintLin = SrgbToLinear(albedoSrgb);
+		d.Layer = GetOrAddAtlasLayer(tex, texLayerMap, atlasLayers);
+		return d;
 	}
 
-	static BlasInfo GetOrBuildBlas(Mesh mesh, MeshInstance3D ownerMi, Dictionary<ulong, BlasInfo> cache, List<GpuBvhNode> nodes, List<GpuTriangle> tris, int maxTris)
+	static BlasInfo GetOrBuildBlas(
+		Mesh mesh,
+		MeshInstance3D ownerMi,
+		Dictionary<ulong, BlasInfo> cache,
+		Dictionary<ulong, int> texLayerMap,
+		List<byte[]> atlasLayers,
+		List<GpuBvhNode> nodes,
+		List<GpuTriangle> tris,
+		List<GpuTriMat> triMats,
+		int maxTris)
 	{
-		ulong matKey = ownerMi?.MaterialOverride != null ? ownerMi.MaterialOverride.GetInstanceId() : 0UL;
+		ulong matKey = 0UL;
+		if (ownerMi != null)
+		{
+			if (ownerMi.MaterialOverride != null)
+			{
+				matKey = ownerMi.MaterialOverride.GetInstanceId();
+			}
+			else
+			{
+				int ovCnt = ownerMi.GetSurfaceOverrideMaterialCount();
+				for (int i = 0; i < ovCnt; i++)
+				{
+					var ov = ownerMi.GetSurfaceOverrideMaterial(i);
+					if (ov != null) matKey = (matKey * 1315423911UL) ^ ov.GetInstanceId();
+				}
+			}
+		}
 		ulong id = mesh.GetInstanceId() ^ (matKey * 0x9E3779B97F4A7C15UL);
 		if (cache.TryGetValue(id, out var existing)) return existing;
 
-		var localTris = new List<(GpuTriangle tri, Vector3 c, Vector3 bmin, Vector3 bmax)>(256);
+		var localTris = new List<(GpuTriangle tri, GpuTriMat mat, Vector3 c, Vector3 bmin, Vector3 bmax)>(256);
 		int surfCount = mesh.GetSurfaceCount();
 		int rawTriCount = 0;
 
-		// Count total triangles first so we can stride-decimate overly dense Poly Haven props cleanly
 		for (int s = 0; s < surfCount; s++)
 		{
 			var arrays = mesh.SurfaceGetArrays(s);
@@ -384,12 +564,15 @@ public sealed class RayTraceScene
 			if (arrays.Count == 0) continue;
 			var verts = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array();
 			if (verts.Length < 3) continue;
+			var uvs = arrays[(int)Mesh.ArrayType.TexUV].AsVector2Array();
+			bool hasUvs = uvs.Length == verts.Length;
 			var indices = arrays[(int)Mesh.ArrayType.Index].AsInt32Array();
 			bool indexed = indices.Length >= 3;
 			int count = indexed ? indices.Length / 3 : verts.Length / 3;
 
-			Material surfMat = ownerMi != null ? ownerMi.GetActiveMaterial(s) : mesh.SurfaceGetMaterial(s);
-			Color triCol = ExtractMaterialBounceColor(surfMat);
+			Material surfMat = SafeGetSurfaceMaterial(mesh, ownerMi, s);
+			MatData md = ExtractMaterialData(surfMat, texLayerMap, atlasLayers);
+			bool isProcedural = md.Layer < -0.001f;
 
 			for (int t = 0; t < count; t++)
 			{
@@ -400,16 +583,39 @@ public sealed class RayTraceScene
 				if ((uint)i0 >= (uint)verts.Length || (uint)i1 >= (uint)verts.Length || (uint)i2 >= (uint)verts.Length) continue;
 				Vector3 v0 = verts[i0], v1 = verts[i1], v2 = verts[i2];
 				Vector3 e1 = v1 - v0, e2 = v2 - v0;
-				if (e1.Cross(e2).LengthSquared() < 1e-10f) continue; // skip degenerate tris
+				if (e1.Cross(e2).LengthSquared() < 1e-10f) continue;
+
+				GpuTriMat gmat;
+				if (isProcedural)
+				{
+					gmat = new GpuTriMat
+					{
+						U0 = md.GroutLin.R, V0 = md.GroutLin.G, U1 = md.GroutLin.B, V1 = md.GroutWidth,
+						U2 = 0f, V2 = 0f, Layer = md.Layer, Rough = md.Roughness,
+						EmR = md.EmissionLin.R, EmG = md.EmissionLin.G, EmB = md.EmissionLin.B, Metal = md.Metallic,
+					};
+				}
+				else
+				{
+					Vector2 uv0 = hasUvs ? uvs[i0] * md.UvScale : Vector2.Zero;
+					Vector2 uv1 = hasUvs ? uvs[i1] * md.UvScale : Vector2.Zero;
+					Vector2 uv2 = hasUvs ? uvs[i2] * md.UvScale : Vector2.Zero;
+					gmat = new GpuTriMat
+					{
+						U0 = uv0.X, V0 = uv0.Y, U1 = uv1.X, V1 = uv1.Y,
+						U2 = uv2.X, V2 = uv2.Y, Layer = hasUvs ? md.Layer : 0f, Rough = md.Roughness,
+						EmR = md.EmissionLin.R, EmG = md.EmissionLin.G, EmB = md.EmissionLin.B, Metal = md.Metallic,
+					};
+				}
 
 				Vector3 bmin = v0.Min(v1).Min(v2);
 				Vector3 bmax = v0.Max(v1).Max(v2);
 				localTris.Add((new GpuTriangle
 				{
-					V0X = v0.X, V0Y = v0.Y, V0Z = v0.Z, ColR = triCol.R,
-					E1X = e1.X, E1Y = e1.Y, E1Z = e1.Z, ColG = triCol.G,
-					E2X = e2.X, E2Y = e2.Y, E2Z = e2.Z, ColB = triCol.B,
-				}, (v0 + v1 + v2) * (1f / 3f), bmin, bmax));
+					V0X = v0.X, V0Y = v0.Y, V0Z = v0.Z, ColR = md.BaseTintLin.R,
+					E1X = e1.X, E1Y = e1.Y, E1Z = e1.Z, ColG = md.BaseTintLin.G,
+					E2X = e2.X, E2Y = e2.Y, E2Z = e2.Z, ColB = md.BaseTintLin.B,
+				}, gmat, (v0 + v1 + v2) * (1f / 3f), bmin, bmax));
 			}
 		}
 
@@ -421,13 +627,12 @@ public sealed class RayTraceScene
 		}
 
 		uint rootIdx = (uint)nodes.Count;
-		int triBase = tris.Count;
 		int n = localTris.Count;
 		var order = new int[n];
 		for (int i = 0; i < n; i++) order[i] = i;
 
-		nodes.Add(new GpuBvhNode()); // reserve root
-		BuildBlasRecursive(nodes, tris, localTris, order, (int)rootIdx, 0, n);
+		nodes.Add(new GpuBvhNode());
+		BuildBlasRecursive(nodes, tris, triMats, localTris, order, (int)rootIdx, 0, n);
 
 		var rootNode = nodes[(int)rootIdx];
 		var bounds = new Aabb(
@@ -454,7 +659,8 @@ public sealed class RayTraceScene
 	static void BuildBlasRecursive(
 		List<GpuBvhNode> nodes,
 		List<GpuTriangle> outTris,
-		List<(GpuTriangle tri, Vector3 c, Vector3 bmin, Vector3 bmax)> src,
+		List<GpuTriMat> outMats,
+		List<(GpuTriangle tri, GpuTriMat mat, Vector3 c, Vector3 bmin, Vector3 bmax)> src,
 		int[] order,
 		int nodeIdx,
 		int start,
@@ -477,7 +683,11 @@ public sealed class RayTraceScene
 		{
 			uint firstTri = (uint)outTris.Count;
 			for (int i = start; i < start + count; i++)
-				outTris.Add(src[order[i]].tri);
+			{
+				var item = src[order[i]];
+				outTris.Add(item.tri);
+				outMats.Add(item.mat);
+			}
 			nodes[nodeIdx] = new GpuBvhNode
 			{
 				MinX = bmin.X, MinY = bmin.Y, MinZ = bmin.Z, LeftOrFirst = firstTri,
@@ -486,7 +696,6 @@ public sealed class RayTraceScene
 			return;
 		}
 
-		// 8-bin Surface Area Heuristic (SAH) split across all 3 axes for ~30-40% faster GPU traversal
 		const int NumBins = 8;
 		Span<SahBin> bins = stackalloc SahBin[NumBins];
 		Span<float> leftArea = stackalloc float[NumBins - 1];
@@ -586,8 +795,8 @@ public sealed class RayTraceScene
 			MaxX = bmax.X, MaxY = bmax.Y, MaxZ = bmax.Z, Count = 0,
 		};
 
-		BuildBlasRecursive(nodes, outTris, src, order, leftIdx, start, mid - start);
-		BuildBlasRecursive(nodes, outTris, src, order, leftIdx + 1, mid, end - mid);
+		BuildBlasRecursive(nodes, outTris, outMats, src, order, leftIdx, start, mid - start);
+		BuildBlasRecursive(nodes, outTris, outMats, src, order, leftIdx + 1, mid, end - mid);
 	}
 
 	void RefreshDynamicInstances()
@@ -627,7 +836,6 @@ public sealed class RayTraceScene
 	{
 		int count = _instances.Count;
 		var gpuList = new List<GpuInstance>(count);
-		var activeIdx = new List<int>(count);
 
 		for (int i = 0; i < count; i++)
 		{
@@ -638,10 +846,8 @@ public sealed class RayTraceScene
 			var inv = xf.AffineInverse();
 			var wb = TransformAabb(xf, inst.LocalBounds);
 
-			int gi = gpuList.Count;
 			gpuList.Add(new GpuInstance
 			{
-				// Rows of 3x4 affine inverse matrix so local_p = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4))
 				R0X = inv.Basis.Row0.X, R0Y = inv.Basis.Row0.Y, R0Z = inv.Basis.Row0.Z, R0W = inv.Origin.X,
 				R1X = inv.Basis.Row1.X, R1Y = inv.Basis.Row1.Y, R1Z = inv.Basis.Row1.Z, R1W = inv.Origin.Y,
 				R2X = inv.Basis.Row2.X, R2Y = inv.Basis.Row2.Y, R2Z = inv.Basis.Row2.Z, R2W = inv.Origin.Z,
@@ -650,7 +856,6 @@ public sealed class RayTraceScene
 				MaxX = wb.End.X, MaxY = wb.End.Y, MaxZ = wb.End.Z,
 				Flags = 1u,
 			});
-			activeIdx.Add(gi);
 		}
 
 		if (gpuList.Count == 0)
@@ -712,7 +917,6 @@ public sealed class RayTraceScene
 			return;
 		}
 
-		// 8-bin SAH split on TLAS as well so huge level rooms & tiny props stay tightly partitioned
 		const int NumBins = 8;
 		Span<SahBin> bins = stackalloc SahBin[NumBins];
 		Span<float> leftArea = stackalloc float[NumBins - 1];
@@ -835,34 +1039,35 @@ public sealed class RayTraceScene
 
 	void RefreshLights(Node root)
 	{
-		// Also include runtime-spawned lights (e.g. player flashlight / lantern)
 		var cam = root.GetViewport()?.GetCamera3D();
-		Vector3 camPos = cam != null ? cam.GlobalPosition : Vector3.Zero;
+		Vector3 camPos;
+		lock (_lock)
+		{
+			camPos = _hasActiveCamPos ? _activeCamPos : (cam != null ? cam.GlobalPosition : Vector3.Zero);
+		}
 
 		var candidates = new List<(Light3D light, float score)>(16);
 		DirectionalLight3D bestSun = null;
 
-		bool physUnits = ProjectSettings.GetSetting("rendering/lights_and_shadows/use_physical_light_units", false).AsBool();
-
 		for (int i = 0; i < _lights.Count; i++)
 		{
 			var l = _lights[i];
-			if (l == null || !GodotObject.IsInstanceValid(l) || !l.IsInsideTree() || !l.IsVisibleInTree() || !l.ShadowEnabled)
+			if (l == null || !GodotObject.IsInstanceValid(l) || !l.IsInsideTree() || !l.IsVisibleInTree())
 				continue;
 			if (l is DirectionalLight3D dl)
 			{
-				float lux = physUnits ? dl.LightIntensityLux * dl.LightEnergy : dl.LightEnergy * 900f;
-				float bestLux = bestSun == null ? -1f : (physUnits ? bestSun.LightIntensityLux * bestSun.LightEnergy : bestSun.LightEnergy * 900f);
-				if (lux > bestLux) bestSun = dl;
+				if (dl.ShadowEnabled && (bestSun == null || GetSunLux(dl) > GetSunLux(bestSun)))
+					bestSun = dl;
 			}
 			else
 			{
 				float range = l is SpotLight3D sl ? sl.SpotRange : l is OmniLight3D ol ? ol.OmniRange : 8f;
-				float lumens = physUnits ? l.LightIntensityLumens * l.LightEnergy : l.LightEnergy * 1200f;
+				float lumens = GetLocalLumens(l);
 				// Ignore disabled/zero-energy or stray unconfigured lights (e.g. Blender default 4096m lamps)
 				if (range <= 0.1f || range > 45f || lumens <= 1f || l.LightEnergy <= 0.01f) continue;
 				float d = camPos.DistanceTo(l.GlobalPosition);
-				if (d < range + 12f) candidates.Add((l, d));
+				if (d < range + 16f)
+					candidates.Add((l, d + (l.ShadowEnabled ? 0f : 4f)));
 			}
 		}
 
@@ -871,14 +1076,14 @@ public sealed class RayTraceScene
 		{
 			foreach (var n in cam.FindChildren("*", "Light3D", true, false))
 			{
-				if (n is Light3D hl && hl.IsVisibleInTree() && hl.ShadowEnabled && hl.LightEnergy > 0.01f && (!physUnits || hl.LightIntensityLumens > 1f))
-					candidates.Add((hl, -10f)); // top priority
+				if (n is Light3D hl && hl.IsVisibleInTree() && hl.LightEnergy > 0.01f && GetLocalLumens(hl) > 1f)
+					candidates.Add((hl, -10f));
 			}
 		}
 
 		candidates.Sort((a, b) => a.score.CompareTo(b.score));
 
-		// Read active WorldEnvironment fog & volumetric fog parameters so RT shadows/AO/GI blend seamlessly with fog
+		// Read active WorldEnvironment fog, volumetric fog, and sky colors
 		Godot.Environment activeEnv = null;
 		foreach (var n in root.FindChildren("*", "WorldEnvironment", true, false))
 		{
@@ -898,6 +1103,12 @@ public sealed class RayTraceScene
 				_volFogEnabled = activeEnv.VolumetricFogEnabled;
 				_volFogDensity = activeEnv.VolumetricFogDensity;
 				_volFogLength = activeEnv.VolumetricFogLength;
+
+				if (activeEnv.Sky?.SkyMaterial is ProceduralSkyMaterial psm)
+				{
+					_skyTopColor = SrgbToLinear(psm.SkyTopColor);
+					_skyHorizonColor = SrgbToLinear(psm.SkyHorizonColor);
+				}
 			}
 			else
 			{
@@ -908,14 +1119,15 @@ public sealed class RayTraceScene
 			if (bestSun != null)
 			{
 				_hasSun = true;
-				// Direction TOWARDS the sun is +Z of the DirectionalLight3D basis (light shines along -Z)
 				_sunDir = bestSun.GlobalTransform.Basis.Z.Normalized();
-				_sunIntensity = physUnits ? bestSun.LightIntensityLux * bestSun.LightEnergy : bestSun.LightEnergy * 900f;
+				_sunIntensity = GetSunLux(bestSun);
+				_sunColor = SrgbToLinear(bestSun.LightColor);
 			}
 			else
 			{
 				_hasSun = false;
 				_sunIntensity = 0f;
+				_sunColor = Colors.White;
 			}
 
 			int n = Math.Min(candidates.Count, _gpuLights.Length);
@@ -927,12 +1139,14 @@ public sealed class RayTraceScene
 				Vector3 fwd = (-l.GlobalTransform.Basis.Z).Normalized();
 				float range = l is SpotLight3D sl ? sl.SpotRange : l is OmniLight3D ol ? ol.OmniRange : 10f;
 				float cosOuter = l is SpotLight3D sl2 ? Mathf.Cos(Mathf.DegToRad(sl2.SpotAngle)) : -2f;
-				float lumens = physUnits ? l.LightIntensityLumens * l.LightEnergy : l.LightEnergy * 1200f;
+				float lumens = GetLocalLumens(l);
+				Color lc = SrgbToLinear(l.LightColor);
 				_gpuLights[i] = new GpuLight
 				{
 					PosX = pos.X, PosY = pos.Y, PosZ = pos.Z, Range = range,
 					DirX = fwd.X, DirY = fwd.Y, DirZ = fwd.Z, CosOuter = cosOuter,
-					Lumens = lumens, Radius = 0.045f,
+					ColR = lc.R * lumens, ColG = lc.G * lumens, ColB = lc.B * lumens,
+					Radius = l.ShadowEnabled ? 0.045f : -0.045f,
 				};
 			}
 		}
@@ -944,13 +1158,18 @@ public sealed class RayTraceScene
 		public int TlasVersion;
 		public GpuBvhNode[] BlasNodes;
 		public GpuTriangle[] Triangles;
+		public GpuTriMat[] TriMats;
+		public byte[][] AtlasLayers;
 		public GpuBvhNode[] TlasNodes;
 		public GpuInstance[] Instances;
 		public GpuLight[] Lights;
 		public int LightCount;
 		public bool HasSun;
 		public Vector3 SunDir;
+		public Color SunColor;
 		public float SunIntensity;
+		public Color SkyTopColor;
+		public Color SkyHorizonColor;
 		public bool FogEnabled;
 		public int FogMode;
 		public float FogDensity;
@@ -974,13 +1193,18 @@ public sealed class RayTraceScene
 				TlasVersion = _tlasVersion,
 				BlasNodes = _blasNodes,
 				Triangles = _triangles,
+				TriMats = _triMats,
+				AtlasLayers = _atlasLayers,
 				TlasNodes = _tlasNodes,
 				Instances = _gpuInstances,
 				Lights = lightsCopy,
 				LightCount = _lightCount,
 				HasSun = _hasSun,
 				SunDir = _sunDir,
+				SunColor = _sunColor,
 				SunIntensity = _sunIntensity,
+				SkyTopColor = _skyTopColor,
+				SkyHorizonColor = _skyHorizonColor,
 				FogEnabled = _fogEnabled,
 				FogMode = _fogMode,
 				FogDensity = _fogDensity,
