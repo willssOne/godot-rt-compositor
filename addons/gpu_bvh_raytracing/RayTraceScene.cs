@@ -88,6 +88,15 @@ public sealed class RayTraceScene
 	bool _hasSun;
 	Vector3 _sunDir = new(0.4f, 0.8f, 0.4f);
 	float _sunIntensity;
+	bool _fogEnabled;
+	int _fogMode;
+	float _fogDensity;
+	float _fogDepthBegin;
+	float _fogDepthEnd = 100f;
+	float _fogDepthCurve = 1f;
+	bool _volFogEnabled;
+	float _volFogDensity;
+	float _volFogLength = 64f;
 	bool _dirtyScene = true;
 
 	// Scratch buffers for fast per-frame TLAS rebuild
@@ -869,8 +878,33 @@ public sealed class RayTraceScene
 
 		candidates.Sort((a, b) => a.score.CompareTo(b.score));
 
+		// Read active WorldEnvironment fog & volumetric fog parameters so RT shadows/AO/GI blend seamlessly with fog
+		Godot.Environment activeEnv = null;
+		foreach (var n in root.FindChildren("*", "WorldEnvironment", true, false))
+		{
+			if (n is WorldEnvironment we && we.Environment != null) { activeEnv = we.Environment; break; }
+		}
+
 		lock (_lock)
 		{
+			if (activeEnv != null)
+			{
+				_fogEnabled = activeEnv.FogEnabled;
+				_fogMode = (int)activeEnv.FogMode;
+				_fogDensity = activeEnv.FogDensity;
+				_fogDepthBegin = activeEnv.FogDepthBegin;
+				_fogDepthEnd = activeEnv.FogDepthEnd;
+				_fogDepthCurve = activeEnv.FogDepthCurve;
+				_volFogEnabled = activeEnv.VolumetricFogEnabled;
+				_volFogDensity = activeEnv.VolumetricFogDensity;
+				_volFogLength = activeEnv.VolumetricFogLength;
+			}
+			else
+			{
+				_fogEnabled = false;
+				_volFogEnabled = false;
+			}
+
 			if (bestSun != null)
 			{
 				_hasSun = true;
@@ -917,6 +951,15 @@ public sealed class RayTraceScene
 		public bool HasSun;
 		public Vector3 SunDir;
 		public float SunIntensity;
+		public bool FogEnabled;
+		public int FogMode;
+		public float FogDensity;
+		public float FogDepthBegin;
+		public float FogDepthEnd;
+		public float FogDepthCurve;
+		public bool VolFogEnabled;
+		public float VolFogDensity;
+		public float VolFogLength;
 	}
 
 	public Snapshot GetSnapshot()
@@ -938,6 +981,15 @@ public sealed class RayTraceScene
 				HasSun = _hasSun,
 				SunDir = _sunDir,
 				SunIntensity = _sunIntensity,
+				FogEnabled = _fogEnabled,
+				FogMode = _fogMode,
+				FogDensity = _fogDensity,
+				FogDepthBegin = _fogDepthBegin,
+				FogDepthEnd = _fogDepthEnd,
+				FogDepthCurve = _fogDepthCurve,
+				VolFogEnabled = _volFogEnabled,
+				VolFogDensity = _volFogDensity,
+				VolFogLength = _volFogLength,
 			};
 		}
 	}

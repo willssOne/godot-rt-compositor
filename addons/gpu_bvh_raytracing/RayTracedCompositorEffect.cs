@@ -76,6 +76,9 @@ public partial class RayTracedCompositorEffect : CompositorEffect
 	/// <summary>When using Checkerboard, Interlaced, or Quarter2x2 patterns, keep pixel-perfect direct shadows traced at 100% full resolution (only 1 cheap ray) while optimizing expensive RTAO/RTGI/Reflections. Disable for maximum FPS.</summary>
 	[Export] public bool KeepShadowsFullRate = true;
 
+	/// <summary>Automatically fade ray-traced shadows, RTAO, RTGI, and reflections into Godot's normal fog and volumetric fog so distant shadows never punch through fog.</summary>
+	[Export] public bool BlendWithFog = true;
+
 	/// <summary>Maximum distance (meters) that sun shadow and reflection rays travel through the BVH before missing into sky.</summary>
 	[Export(PropertyHint.Range, "10,150,1")] public float MaxTraceDistance = 55.0f;
 
@@ -195,8 +198,8 @@ public partial class RayTracedCompositorEffect : CompositorEffect
 	/// <summary>Overall visibility/intensity of ray-traced glossy reflections (independent of GI Strength).</summary>
 	[Export(PropertyHint.Range, "0,2.5,0.05")] public float ReflectionStrength = 0.85f;
 
-	/// <summary>Roughness cutoff above which reflection rays are skipped (0.0 = mirrors only, 1.0 = all surfaces). Lower values improve FPS.</summary>
-	[Export(PropertyHint.Range, "0.05,1.0,0.02")] public float ReflectionRoughnessCutoff = 0.78f;
+	/// <summary>Roughness cutoff above which reflection rays are skipped (0.0 = mirrors only, 1.0 = all surfaces). Keep around 0.45-0.60 so matte walls stay matte while metals/glass reflect cleanly.</summary>
+	[Export(PropertyHint.Range, "0.05,1.0,0.02")] public float ReflectionRoughnessCutoff = 0.55f;
 
 	/// <summary>Maximum travel distance (meters) of reflection rays before sampling the procedural horror sky gradient.</summary>
 	[Export(PropertyHint.Range, "4,60,1")] public float ReflectionMaxDistance = 22.0f;
@@ -358,6 +361,12 @@ layout(std140, set = 0, binding = 8) uniform Params {
 } u;
 
 layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D out_gi;
+
+// Decodes Godot 4 Forward+'s packed normal_roughness.w channel (folds roughness into [0, 127/255] with upper-half flag bit)
+float decode_godot_roughness(float w) {
+	if (w > 0.5) w = 1.0 - w;
+	return clamp(w / (127.0 / 255.0), 0.02, 1.0);
+}
 
 // Interleaved Gradient Noise (blue-noise-like spatial distribution for ultra-low variance)
 float ign(vec2 p, float frame) {
@@ -698,7 +707,7 @@ void main() {
 	vec4 nr = texelFetch(normal_rough_tex, uv, 0);
 	vec3 view_n = normalize(nr.xyz * 2.0 - 1.0);
 	vec3 world_n = normalize(mat3(u.cam_xf) * view_n);
-	float rough = clamp(nr.w, 0.04, 1.0);
+	float rough = decode_godot_roughness(nr.w);
 
 	float bias = u.p3.x + lin_z * u.p3.y;
 	float s_bias_base = u.p6.z + lin_z * u.p3.y;
@@ -1154,17 +1163,43 @@ layout(push_constant, std430) uniform Push {
 	vec4 p1; // x = shadow_strength, y = ao_strength, z = debug_mode, w = gi_strength
 	vec4 p2; // x = depth_sens, y = normal_pow, z = shadow_darkness, w = lit_mask_thresh
 	vec4 p3; // x = split_pos, y = div_r, z = div_g, w = div_b
+	vec4 p4; // x = fog_mode_flags (0=off, 1=exp, 2=depth), y = fog_density, z = fog_begin, w = fog_end
+	vec4 p5; // x = fog_curve, y = vol_fog_density (>0 = on), z = vol_fog_length, w = unused
 } push;
 
 const float KERNEL[3] = float[3](1.0, 0.5, 0.25);
 
-vec3 apply_rt_composite(vec3 base_col, vec2 rt_vis_ao, vec3 gi_refl) {
-	float ao_factor = mix(1.0, rt_vis_ao.y, push.p1.y);
+float decode_godot_roughness(float w) {
+	if (w > 0.5) w = 1.0 - w;
+	return clamp(w / (127.0 / 255.0), 0.02, 1.0);
+}
+
+float compute_fog_transmittance(float lin_z) {
+	float surf_vis = 1.0;
+	int fmode = int(push.p4.x + 0.5);
+	if (fmode == 1) {
+		float fa = 1.0 - exp(-lin_z * push.p4.y);
+		surf_vis *= (1.0 - clamp(fa, 0.0, 1.0));
+	} else if (fmode == 2) {
+		float d = clamp((lin_z - push.p4.z) / max(push.p4.w - push.p4.z, 0.001), 0.0, 1.0);
+		float fa = pow(d, max(push.p5.x, 0.01)) * push.p4.y;
+		surf_vis *= (1.0 - clamp(fa, 0.0, 1.0));
+	}
+	if (push.p5.y > 0.00001) {
+		float vd = min(lin_z, max(push.p5.z, 1.0));
+		float va = 1.0 - exp(-vd * push.p5.y * 1.35);
+		surf_vis *= (1.0 - clamp(va, 0.0, 1.0));
+	}
+	return clamp(surf_vis, 0.0, 1.0);
+}
+
+vec3 apply_rt_composite(vec3 base_col, vec2 rt_vis_ao, vec3 gi_refl, float lin_z) {
+	float surf_vis = compute_fog_transmittance(lin_z);
+	float ao_factor = mix(1.0, rt_vis_ao.y, push.p1.y * surf_vis);
 	float luma = dot(base_col, vec3(0.2126, 0.7152, 0.0722));
 	float lit_mask = smoothstep(push.p2.w, push.p2.w + 0.125, luma);
-	float shadow_factor = mix(1.0, mix(1.0 - push.p1.x * push.p2.z, 1.0, rt_vis_ao.x), lit_mask);
-	// gi_refl already carries independent GiStrength and ReflectionStrength scaling!
-	return base_col * ao_factor * shadow_factor + gi_refl * push.p1.w;
+	float shadow_factor = mix(1.0, mix(1.0 - push.p1.x * push.p2.z, 1.0, rt_vis_ao.x), lit_mask * surf_vis);
+	return base_col * ao_factor * shadow_factor + gi_refl * (push.p1.w * surf_vis);
 }
 
 void main() {
@@ -1184,7 +1219,7 @@ void main() {
 
 	vec4 nr_c = texelFetch(normal_rough_tex, uv, 0);
 	vec3 cn = normalize(nr_c.xyz * 2.0 - 1.0);
-	float c_rough = clamp(nr_c.w, 0.0, 1.0);
+	float c_rough = decode_godot_roughness(nr_c.w);
 	float cz = center.z;
 	bool keep_sharp_shadow = push.p0.z < 0.0;
 	int step_px = abs(int(push.p0.z));
@@ -1240,7 +1275,7 @@ void main() {
 		if (abs(uv.x - mid) <= 1) {
 			col.rgb = push.p3.yzw;
 		} else if (uv.x < mid) {
-			col.rgb = apply_rt_composite(col.rgb, filtered, filtered_gi);
+			col.rgb = apply_rt_composite(col.rgb, filtered, filtered_gi, cz);
 		}
 	} else if (dbg == 2) {
 		col.rgb = vec3(filtered.x);
@@ -1254,7 +1289,7 @@ void main() {
 	} else if (dbg == 6) {
 		col.rgb = cn * 0.5 + 0.5;
 	} else {
-		col.rgb = apply_rt_composite(col.rgb, filtered, filtered_gi);
+		col.rgb = apply_rt_composite(col.rgb, filtered, filtered_gi, cz);
 	}
 	imageStore(color_img, uv, col);
 }
@@ -1289,8 +1324,8 @@ void main() {
 	readonly float[] _uboFloats = new float[104];
 	readonly byte[] _tempUboBytes = new byte[240]; // 3 mat4 (192) + 3 vec4 (48)
 	readonly float[] _tempUboFloats = new float[60];
-	readonly byte[] _pushBytes = new byte[64];     // 4 vec4 (64)
-	readonly float[] _pushFloats = new float[16];
+	readonly byte[] _pushBytes = new byte[96];     // 6 vec4 (96 bytes, within Vulkan 128B guarantee)
+	readonly float[] _pushFloats = new float[24];
 
 	public RayTracedCompositorEffect()
 	{
@@ -1828,7 +1863,7 @@ void main() {
 			int passes = Math.Clamp(DenoisePasses, 0, 5);
 			if (passes == 0)
 			{
-				RunDenoisePass(rd, colorImage, histWriteRt, _rtTexA, histWriteGi, _rtGiA, nrTex, size, gx, gy, 0, true, activeDebug, compSh, compAo, compGi);
+				RunDenoisePass(rd, colorImage, histWriteRt, _rtTexA, histWriteGi, _rtGiA, nrTex, size, gx, gy, 0, true, activeDebug, compSh, compAo, compGi, snap);
 			}
 			else
 			{
@@ -1842,7 +1877,7 @@ void main() {
 					bool isFinal = (p == passes - 1);
 					int stepPx = Math.Max(1, Mathf.RoundToInt((1 << p) * DenoiseKernelScale));
 					if (effPixelPerfect) stepPx = -stepPx;
-					RunDenoisePass(rd, colorImage, srcRt, dstRt, srcGi, dstGi, nrTex, size, gx, gy, stepPx, isFinal, activeDebug, compSh, compAo, compGi);
+					RunDenoisePass(rd, colorImage, srcRt, dstRt, srcGi, dstGi, nrTex, size, gx, gy, stepPx, isFinal, activeDebug, compSh, compAo, compGi, snap);
 					srcRt = dstRt;
 					srcGi = dstGi;
 					dstRt = (dstRt == _rtTexA) ? _rtTexB : _rtTexA;
@@ -1852,7 +1887,7 @@ void main() {
 		}
 	}
 
-	void RunDenoisePass(RenderingDevice rd, Rid colorImage, Rid srcRt, Rid dstRt, Rid srcGi, Rid dstGi, Rid nrTex, Vector2I size, uint gx, uint gy, int stepPx, bool isFinal, DebugMode activeDebug, float compSh, float compAo, float compGi)
+	void RunDenoisePass(RenderingDevice rd, Rid colorImage, Rid srcRt, Rid dstRt, Rid srcGi, Rid dstGi, Rid nrTex, Vector2I size, uint gx, uint gy, int stepPx, bool isFinal, DebugMode activeDebug, float compSh, float compAo, float compGi, in RayTraceScene.Snapshot snap)
 	{
 		var uniforms = new Godot.Collections.Array<RDUniform>();
 		using var uCol = new RDUniform { UniformType = RenderingDevice.UniformType.Image, Binding = 0 };
@@ -1890,6 +1925,14 @@ void main() {
 		_pushFloats[13] = SplitDividerColor.R;
 		_pushFloats[14] = SplitDividerColor.G;
 		_pushFloats[15] = SplitDividerColor.B;
+		_pushFloats[16] = (BlendWithFog && snap.FogEnabled) ? (snap.FogMode == 1 ? 2f : 1f) : 0f;
+		_pushFloats[17] = snap.FogDensity;
+		_pushFloats[18] = snap.FogDepthBegin;
+		_pushFloats[19] = snap.FogDepthEnd;
+		_pushFloats[20] = snap.FogDepthCurve;
+		_pushFloats[21] = (BlendWithFog && snap.VolFogEnabled) ? snap.VolFogDensity : 0f;
+		_pushFloats[22] = snap.VolFogLength;
+		_pushFloats[23] = 0f;
 		Buffer.BlockCopy(_pushFloats, 0, _pushBytes, 0, _pushBytes.Length);
 
 		var set = UniformSetCacheRD.GetCache(_denoiseShader, 0, uniforms);
