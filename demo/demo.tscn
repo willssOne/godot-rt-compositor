@@ -1,0 +1,196 @@
+[gd_scene format=3]
+
+[ext_resource type="Compositor" path="res://addons/gpu_bvh_raytracing/default_rt_compositor.tres" id="1_comp"]
+[ext_resource type="Script" path="res://demo/DemoController.cs" id="2_ctrl"]
+
+[sub_resource type="ProceduralSkyMaterial" id="sky_mat"]
+sky_top_color = Color(0.28, 0.42, 0.65, 1)
+sky_horizon_color = Color(0.75, 0.72, 0.68, 1)
+ground_bottom_color = Color(0.16, 0.15, 0.15, 1)
+ground_horizon_color = Color(0.65, 0.62, 0.58, 1)
+
+[sub_resource type="Sky" id="sky"]
+sky_material = SubResource("sky_mat")
+
+[sub_resource type="Environment" id="env"]
+background_mode = 2
+sky = SubResource("sky")
+ambient_light_source = 3
+ambient_light_sky_contribution = 0.45
+ambient_light_energy = 0.4
+tonemap_mode = 2
+tonemap_white = 6.0
+glow_enabled = true
+glow_intensity = 0.25
+glow_bloom = 0.03
+
+[sub_resource type="StandardMaterial3D" id="mat_floor"]
+albedo_color = Color(0.55, 0.54, 0.52, 1)
+metallic = 0.15
+roughness = 0.34
+
+[sub_resource type="StandardMaterial3D" id="mat_wall_red"]
+albedo_color = Color(0.82, 0.22, 0.16, 1)
+roughness = 0.85
+
+[sub_resource type="StandardMaterial3D" id="mat_wall_teal"]
+albedo_color = Color(0.14, 0.64, 0.72, 1)
+roughness = 0.85
+
+[sub_resource type="StandardMaterial3D" id="mat_wall_white"]
+albedo_color = Color(0.78, 0.77, 0.74, 1)
+roughness = 0.85
+
+[sub_resource type="StandardMaterial3D" id="mat_mirror"]
+albedo_color = Color(0.12, 0.13, 0.15, 1)
+metallic = 0.96
+roughness = 0.04
+
+[sub_resource type="StandardMaterial3D" id="mat_chrome"]
+albedo_color = Color(0.22, 0.24, 0.26, 1)
+metallic = 0.95
+roughness = 0.08
+
+[sub_resource type="StandardMaterial3D" id="mat_gold"]
+albedo_color = Color(0.85, 0.66, 0.24, 1)
+metallic = 0.88
+roughness = 0.22
+
+[sub_resource type="StandardMaterial3D" id="mat_emissive"]
+albedo_color = Color(1.0, 0.82, 0.35, 1)
+emission_enabled = true
+emission = Color(1.0, 0.72, 0.2, 1)
+emission_energy_multiplier = 2.0
+
+[sub_resource type="BoxMesh" id="mesh_floor"]
+size = Vector3(16, 0.4, 16)
+
+[sub_resource type="BoxMesh" id="mesh_wall_side"]
+size = Vector3(0.4, 5.0, 12.0)
+
+[sub_resource type="BoxMesh" id="mesh_wall_back"]
+size = Vector3(12.0, 5.0, 0.4)
+
+[sub_resource type="BoxMesh" id="mesh_mirror"]
+size = Vector3(4.2, 3.2, 0.12)
+
+[sub_resource type="SphereMesh" id="mesh_sphere"]
+radius = 0.75
+height = 1.5
+
+[sub_resource type="BoxMesh" id="mesh_cube"]
+size = Vector3(0.9, 0.9, 0.9)
+
+[sub_resource type="CylinderMesh" id="mesh_bar"]
+top_radius = 0.045
+bottom_radius = 0.045
+height = 3.2
+
+[sub_resource type="BoxMesh" id="mesh_pedestal"]
+size = Vector3(1.5, 0.7, 1.5)
+
+[sub_resource type="SphereMesh" id="mesh_orb"]
+radius = 0.28
+height = 0.56
+
+[node name="Demo" type="Node3D" node_paths=PackedStringArray("Camera", "WorldEnv", "Flashlight", "SpinningCube", "HudLabel")]
+script = ExtResource("2_ctrl")
+Camera = NodePath("Camera3D")
+WorldEnv = NodePath("WorldEnvironment")
+Flashlight = NodePath("Camera3D/Flashlight")
+SpinningCube = NodePath("SpinningCube")
+HudLabel = NodePath("CanvasLayer/Panel/HudLabel")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("env")
+compositor = ExtResource("1_comp")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.82, -0.38, 0.43, 0, 0.75, 0.66, -0.57, -0.54, 0.62, 0, 8, 0)
+light_energy = 1.4
+light_color = Color(1, 0.96, 0.89, 1)
+shadow_enabled = true
+
+[node name="Camera3D" type="Camera3D" parent="."]
+transform = Transform3D(0.99, -0.02, 0.14, 0, 0.99, 0.14, -0.14, -0.14, 0.98, 1.0, 2.35, 6.2)
+fov = 68.0
+
+[node name="Flashlight" type="SpotLight3D" parent="Camera3D"]
+visible = false
+light_energy = 6.0
+light_color = Color(1, 0.95, 0.86, 1)
+shadow_enabled = true
+spot_range = 20.0
+spot_angle = 32.0
+
+[node name="Floor" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.2, 0)
+mesh = SubResource("mesh_floor")
+surface_material_override/0 = SubResource("mat_floor")
+
+[node name="LeftRedWall" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -5.8, 2.5, 0)
+mesh = SubResource("mesh_wall_side")
+surface_material_override/0 = SubResource("mat_wall_red")
+
+[node name="RightTealWall" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.8, 2.5, 0)
+mesh = SubResource("mesh_wall_side")
+surface_material_override/0 = SubResource("mat_wall_teal")
+
+[node name="BackWall" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2.5, -5.8)
+mesh = SubResource("mesh_wall_back")
+surface_material_override/0 = SubResource("mat_wall_white")
+
+[node name="AngledMirror" type="MeshInstance3D" parent="."]
+transform = Transform3D(0.94, 0, 0.34, 0, 1, 0, -0.34, 0, 0.94, -1.8, 1.65, -3.5)
+mesh = SubResource("mesh_mirror")
+surface_material_override/0 = SubResource("mat_mirror")
+
+[node name="Pedestal" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.9, 0.35, -1.2)
+mesh = SubResource("mesh_pedestal")
+surface_material_override/0 = SubResource("mat_wall_white")
+
+[node name="ChromeSphere" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.9, 1.45, -1.2)
+mesh = SubResource("mesh_sphere")
+surface_material_override/0 = SubResource("mat_chrome")
+
+[node name="SpinningCube" type="MeshInstance3D" parent="." groups=["rt_dynamic"]]
+transform = Transform3D(0.86, -0.35, 0.36, 0.35, 0.93, 0.08, -0.36, 0.06, 0.93, -2.1, 1.4, 0.8)
+mesh = SubResource("mesh_cube")
+surface_material_override/0 = SubResource("mat_gold")
+
+[node name="EmissiveOrb" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -4.6, 0.7, -1.6)
+mesh = SubResource("mesh_orb")
+surface_material_override/0 = SubResource("mat_emissive")
+
+[node name="ThinBar1" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3.8, 1.6, 1.0)
+mesh = SubResource("mesh_bar")
+surface_material_override/0 = SubResource("mat_gold")
+
+[node name="ThinBar2" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 4.3, 1.6, 1.0)
+mesh = SubResource("mesh_bar")
+surface_material_override/0 = SubResource("mat_gold")
+
+[node name="ThinBar3" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 4.8, 1.6, 1.0)
+mesh = SubResource("mesh_bar")
+surface_material_override/0 = SubResource("mat_gold")
+
+[node name="CanvasLayer" type="CanvasLayer" parent="."]
+
+[node name="Panel" type="PanelContainer" parent="CanvasLayer"]
+offset_left = 12.0
+offset_top = 12.0
+offset_right = 920.0
+offset_bottom = 86.0
+
+[node name="HudLabel" type="Label" parent="CanvasLayer/Panel"]
+layout_mode = 2
+text = "GPU BVH Ray Tracing Demo"

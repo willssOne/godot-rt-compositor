@@ -1,0 +1,17 @@
+[gd_resource type="Compositor" format=3]
+
+[ext_resource type="Script" path="res://addons/gpu_bvh_raytracing/RayTracedCompositorEffect.cs" id="1"]
+
+[sub_resource type="CompositorEffect" id="gpu_bvh_rt"]
+resource_local_to_scene = false
+resource_name = "GPU BVH Ray Tracing"
+enabled = true
+effect_callback_type = 3
+access_resolved_color = true
+access_resolved_depth = true
+needs_motion_vectors = false
+needs_normal_roughness = true
+script = ExtResource("1")
+
+[resource]
+compositor_effects = Array[CompositorEffect]([SubResource("gpu_bvh_rt")])
