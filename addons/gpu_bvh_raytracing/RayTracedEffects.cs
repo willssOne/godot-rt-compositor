@@ -180,6 +180,9 @@ public partial class RayTracedEffects : CompositorEffect
 	/// <summary>Number of diffuse light bounces traced per GI ray (1 = single-bounce color bleed, 2-4 = rich photoreal multi-bounce indirect lighting around corners).</summary>
 	[Export(PropertyHint.Range, "1,4,1")] public int GiBounces = 2;
 
+	/// <summary>How many of the per-pixel GI rays (AoSamples) continue past the first bounce. The rest stop after one bounce, and the ones that continue are weighted up, so the averaged lighting stays the same; fewer paths = much faster with slightly more frame-to-frame noise in the 2nd+ bounce. Set equal to AoSamples for every ray to bounce fully.</summary>
+	[Export(PropertyHint.Range, "1,12,1")] public int GiFullBouncePaths = 1;
+
 	/// <summary>Energy retention multiplier for each additional GI bounce (2nd, 3rd, 4th bounce). Higher values carry warm bounce light deeper into shadowed rooms.</summary>
 	[Export(PropertyHint.Range, "0.2,1.0,0.05")] public float GiBounceDecay = 0.78f;
 
@@ -299,6 +302,9 @@ public partial class RayTracedEffects : CompositorEffect
 
 	/// <summary>Divider line color used in SplitCompare mode.</summary>
 	[Export] public Color SplitDividerColor = new(1.0f, 0.72f, 0.22f);
+
+	/// <summary>Print the GPU time of each ray-tracing pass (trace, temporal, denoise, upsample) to the Output panel every 2 seconds, for the largest viewport.</summary>
+	[Export] public bool ProfileGpu = false;
 
 	/// <summary>Optional runtime debug override toggled via F8 in-game without mutating the .tres resource.</summary>
 	public static DebugMode? RuntimeDebugOverride { get; set; }
@@ -424,7 +430,7 @@ layout(std140, set = 0, binding = 8) uniform Params {
 	vec4 p5;             // x = refl_rough_cut, y = refl_max_dist, z = refl_blur, w = refl_fresnel
 	vec4 p6;             // x = flags_mask, y = gi_clamp, z = shadow_bias, w = trace_pattern
 	vec4 p7;             // x = gi_bounces, y = gi_bounce_decay, z = refl_bounces, w = refl_bounce_decay
-	vec4 p8;             // x = gi_strength, y = shadow_min_t, z = unused, w = unused
+	vec4 p8;             // x = gi_strength, y = shadow_min_t, z = gi_full_bounce_paths, w = unused
 } u;
 
 layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D out_gi;
@@ -495,7 +501,7 @@ bool trace_blas_any(uint blas_root, vec3 ro, vec3 rd, float t_min, float t_max) 
 	BvhNode root = blas_nodes[blas_root];
 	if (hit_aabb_t(ro, inv_d, root.bmin_left.xyz, root.bmax_cnt.xyz, t_min, t_max) > 1e29)
 		return false;
-	uint stack[24];
+	uint stack[32];
 	int sp = 0;
 	stack[sp++] = blas_root;
 	while (sp > 0) {
@@ -508,7 +514,7 @@ bool trace_blas_any(uint blas_root, vec3 ro, vec3 rd, float t_min, float t_max) 
 				if (hit_tri_bary(ro, rd, triangles[first + i], t_min, t_max, t, b))
 					return true;
 			}
-		} else if (sp < 22) {
+		} else if (sp < 30) {
 			BvhNode nL = blas_nodes[first];
 			BvhNode nR = blas_nodes[first + 1u];
 			float tL = hit_aabb_t(ro, inv_d, nL.bmin_left.xyz, nL.bmax_cnt.xyz, t_min, t_max);
@@ -536,8 +542,8 @@ float trace_blas_closest(uint blas_root, vec3 ro, vec3 rd, float t_min, float t_
 	float rt = hit_aabb_t(ro, inv_d, root.bmin_left.xyz, root.bmax_cnt.xyz, t_min, best);
 	if (rt >= best) return best;
 
-	uint stack[24];
-	float tstack[24];
+	uint stack[32];
+	float tstack[32];
 	int sp = 0;
 	stack[sp] = blas_root;
 	tstack[sp] = rt;
@@ -560,7 +566,7 @@ float trace_blas_closest(uint blas_root, vec3 ro, vec3 rd, float t_min, float t_
 					did_hit = true;
 				}
 			}
-		} else if (sp < 22) {
+		} else if (sp < 30) {
 			BvhNode nL = blas_nodes[first];
 			BvhNode nR = blas_nodes[first + 1u];
 			float tL = hit_aabb_t(ro, inv_d, nL.bmin_left.xyz, nL.bmax_cnt.xyz, t_min, best);
@@ -591,7 +597,7 @@ bool trace_scene_any(vec3 ro, vec3 rd, float t_min, float t_max) {
 	BvhNode root = tlas_nodes[0u];
 	if (hit_aabb_t(ro, inv_d, root.bmin_left.xyz, root.bmax_cnt.xyz, t_min, t_max) > 1e29)
 		return false;
-	uint stack[24];
+	uint stack[32];
 	int sp = 0;
 	stack[sp++] = 0u;
 	while (sp > 0) {
@@ -606,7 +612,7 @@ bool trace_scene_any(vec3 ro, vec3 rd, float t_min, float t_max) {
 				if (trace_blas_any(floatBitsToUint(inst.bmin_blas.w), lo, ld, t_min, t_max))
 					return true;
 			}
-		} else if (sp < 22) {
+		} else if (sp < 30) {
 			BvhNode nL = tlas_nodes[first];
 			BvhNode nR = tlas_nodes[first + 1u];
 			float tL = hit_aabb_t(ro, inv_d, nL.bmin_left.xyz, nL.bmax_cnt.xyz, t_min, t_max);
@@ -637,8 +643,8 @@ float trace_scene_closest(vec3 ro, vec3 rd, float t_min, float t_max, out uint h
 	float rt = hit_aabb_t(ro, inv_d, root.bmin_left.xyz, root.bmax_cnt.xyz, t_min, best);
 	if (rt >= best) return best;
 
-	uint stack[24];
-	float tstack[24];
+	uint stack[32];
+	float tstack[32];
 	int sp = 0;
 	stack[sp] = 0u;
 	tstack[sp] = rt;
@@ -663,7 +669,7 @@ float trace_scene_closest(vec3 ro, vec3 rd, float t_min, float t_max, out uint h
 					hit_world_n = wn;
 				}
 			}
-		} else if (sp < 22) {
+		} else if (sp < 30) {
 			BvhNode nL = tlas_nodes[first];
 			BvhNode nR = tlas_nodes[first + 1u];
 			float tL = hit_aabb_t(ro, inv_d, nL.bmin_left.xyz, nL.bmax_cnt.xyz, t_min, best);
@@ -984,7 +990,14 @@ void main() {
 		float occ = 0.0;
 		float ao_pow = u.p4.x;
 		float em_boost = u.p4.w;
+		// Only n_full of the n_ao paths go past the first bounce; their deeper bounces are weighted by
+		// n_ao / n_full so the expected GI is unchanged. The subset rotates every frame and is the same for
+		// every pixel, so whole warps skip the deep bounces together instead of waiting on one lane.
+		int n_full = clamp(int(u.p8.z + 0.5), 1, n_ao);
+		int full_start = frame_i % n_ao;
+		float deep_w = float(n_ao) / float(n_full);
 		for (int i = 0; i < n_ao; i++) {
+			bool full_path = ((i - full_start + n_ao) % n_ao) < n_full;
 			vec2 xi = stratified_r2(vec2(uv), i, n_ao, frame, 11.9);
 			float phi = 6.2831853 * xi.x;
 			float sin_t = sqrt(xi.y);
@@ -1016,9 +1029,9 @@ void main() {
 							vec3 scr_rad = sample_screen_radiance(cur_pos, cur_n, cam_pos, s_conf);
 							bounce_rad = mix(bounce_rad, scr_rad, s_conf * 0.70);
 						}
-						gi_bounce += throughput * bounce_rad * cur_att;
+						gi_bounce += throughput * bounce_rad * cur_att * (b == 0 ? 1.0 : deep_w);
 
-						if (b + 1 >= gi_bounces) break;
+						if (b + 1 >= gi_bounces || !full_path) break;
 						throughput *= clamp(h_alb, vec3(0.04), vec3(0.92)) * gi_decay;
 						if (max(throughput.r, max(throughput.g, throughput.b)) < 0.04) break;
 
@@ -1034,7 +1047,7 @@ void main() {
 						float bt_hit = trace_scene_closest(bro, brd, 0.015, bmax, cur_tri, cur_bary, cur_n);
 						if (bt_hit >= bmax) {
 							if (gi_sky > 0.001 && sun_present > 0.01)
-								gi_bounce += throughput * eval_sky_rgb(brd, sun_present) * (gi_sky * 0.45);
+								gi_bounce += throughput * eval_sky_rgb(brd, sun_present) * (gi_sky * 0.45 * deep_w);
 							break;
 						}
 						cur_pos = bro + brd * bt_hit;
@@ -1737,7 +1750,6 @@ void main() {
 	Rid _blasBuf, _triBuf, _triMatBuf, _matAtlasTex, _tlasBuf, _instBuf, _lightBuf, _uboBuf, _tempUboBuf, _upUboBuf;
 	int _blasBufBytes, _triBufBytes, _triMatBufBytes, _tlasBufBytes, _instBufBytes;
 	int _uploadedStaticVer = -1, _uploadedTlasVer = -1;
-	Vector2I _texSize;
 	bool _compiled;
 	bool _hasPrevFrame;
 	int _histParity;
@@ -1779,17 +1791,14 @@ void main() {
 		Free(ref _denoisePipe); Free(ref _denoiseShader);
 		Free(ref _upsamplePipe); Free(ref _upsampleShader);
 		Free(ref _samplerNearest); Free(ref _samplerLinear); Free(ref _samplerAtlas);
-		Free(ref _rtTexA); Free(ref _rtTexB);
-		Free(ref _rtGiA); Free(ref _rtGiB);
-		Free(ref _histRt0); Free(ref _histRt1);
-		Free(ref _histGi0); Free(ref _histGi1);
-		Free(ref _histMeta0); Free(ref _histMeta1);
+		_rtTexA = _rtTexB = _rtGiA = _rtGiB = default;
+		_histRt0 = _histRt1 = _histGi0 = _histGi1 = _histMeta0 = _histMeta1 = default;
+		_resetViews = true;
 		Free(ref _blasBuf); Free(ref _triBuf); Free(ref _triMatBuf); Free(ref _matAtlasTex);
 		Free(ref _tlasBuf); Free(ref _instBuf); Free(ref _lightBuf);
 		Free(ref _uboBuf); Free(ref _tempUboBuf); Free(ref _upUboBuf);
 		_compiled = false;
 		_hasPrevFrame = false;
-		_texSize = Vector2I.Zero;
 		_uploadedStaticVer = -1;
 		_uploadedTlasVer = -1;
 		_blasBufBytes = _triBufBytes = _triMatBufBytes = _tlasBufBytes = _instBufBytes = 0;
@@ -1820,9 +1829,38 @@ void main() {
 		return pipe.IsValid;
 	}
 
+	bool AllGpuResourcesValid() =>
+		_tracePipe.IsValid && _tempPipe.IsValid && _denoisePipe.IsValid && _upsamplePipe.IsValid
+		&& _samplerNearest.IsValid && _samplerLinear.IsValid && _samplerAtlas.IsValid
+		&& _uboBuf.IsValid && _tempUboBuf.IsValid && _upUboBuf.IsValid && _lightBuf.IsValid;
+
+	// Hash of the shader sources that failed to compile: stops a broken shader from being recompiled (and
+	// its error printed) every frame, while edited sources after a hot-reload still get a fresh attempt.
+	int _failedShaderHash;
+	int _compiledShaderHash;
+	static int ShaderSetHash => HashCode.Combine(TraceShaderSrc, TemporalShaderSrc, DenoiseCompShaderSrc, UpsampleCompShaderSrc);
+
 	bool EnsureCompiled(RenderingDevice rd)
 	{
-		if (_compiled) return true;
+		// A C# assembly reload in the editor restores private fields (including _compiled) but leaves
+		// fields added by the new code empty, so check every resource instead of trusting the flag.
+		// Also recompile when the shader sources changed (edited code reloaded in the editor).
+		if (_compiled && _compiledShaderHash == ShaderSetHash && AllGpuResourcesValid()) return true;
+		if (_failedShaderHash != 0 && _failedShaderHash == ShaderSetHash) return false;
+		FreeGpu(rd);
+		if (!CompileAll(rd))
+		{
+			FreeGpu(rd);
+			_failedShaderHash = ShaderSetHash;
+			return false;
+		}
+		_failedShaderHash = 0;
+		_compiledShaderHash = ShaderSetHash;
+		return true;
+	}
+
+	bool CompileAll(RenderingDevice rd)
+	{
 		if (!CompileCompute(rd, TraceShaderSrc, out _traceShader, out _tracePipe)) return false;
 		if (!CompileCompute(rd, TemporalShaderSrc, out _tempShader, out _tempPipe)) return false;
 		if (!CompileCompute(rd, DenoiseCompShaderSrc, out _denoiseShader, out _denoisePipe)) return false;
@@ -1863,48 +1901,86 @@ void main() {
 		return true;
 	}
 
-	Rid CreateRgba16fTex(RenderingDevice rd, Vector2I size)
+	// Per-viewport state. Every viewport that renders this world (main camera, CCTV feed, editor viewports,
+	// camera previews) gets its own targets and temporal history: sharing one set made each extra viewport
+	// reallocate all ten textures and wipe the main view's history every time it rendered.
+	sealed class ViewState
 	{
-		using var fmt = new RDTextureFormat
-		{
-			Format = RenderingDevice.DataFormat.R16G16B16A16Sfloat,
-			Width = (uint)size.X,
-			Height = (uint)size.Y,
-			Depth = 1,
-			ArrayLayers = 1,
-			Mipmaps = 1,
-			TextureType = RenderingDevice.TextureType.Type2D,
-			UsageBits = RenderingDevice.TextureUsageBits.StorageBit
-				| RenderingDevice.TextureUsageBits.SamplingBit
-				| RenderingDevice.TextureUsageBits.CanUpdateBit
-				| RenderingDevice.TextureUsageBits.CanCopyFromBit,
-		};
-		using var view = new RDTextureView();
-		return rd.TextureCreate(fmt, view);
+		public Vector2I Size;
+		public bool HasPrev;
+		public int Parity;
+		public Projection PrevViewProj;
+		public ulong LastFrame;
 	}
 
-	void EnsureTargets(RenderingDevice rd, Vector2I size)
+	static readonly StringName TargetContext = "rt_effects";
+	static readonly StringName[] TargetNames =
 	{
-		if (_texSize == size && _rtTexA.IsValid && _rtTexB.IsValid && _rtGiA.IsValid && _histRt0.IsValid) return;
-		void Free(ref Rid r) { if (r.IsValid) { rd.FreeRid(r); r = default; } }
-		Free(ref _rtTexA); Free(ref _rtTexB);
-		Free(ref _rtGiA); Free(ref _rtGiB);
-		Free(ref _histRt0); Free(ref _histRt1);
-		Free(ref _histGi0); Free(ref _histGi1);
-		Free(ref _histMeta0); Free(ref _histMeta1);
+		"rt_a", "rt_b", "gi_a", "gi_b", "hist_rt0", "hist_rt1", "hist_gi0", "hist_gi1", "hist_meta0", "hist_meta1",
+	};
+	readonly Dictionary<ulong, ViewState> _views = new();
+	ViewState _vs;
+	volatile bool _resetViews;
 
-		_rtTexA = CreateRgba16fTex(rd, size);
-		_rtTexB = CreateRgba16fTex(rd, size);
-		_rtGiA = CreateRgba16fTex(rd, size);
-		_rtGiB = CreateRgba16fTex(rd, size);
-		_histRt0 = CreateRgba16fTex(rd, size);
-		_histRt1 = CreateRgba16fTex(rd, size);
-		_histGi0 = CreateRgba16fTex(rd, size);
-		_histGi1 = CreateRgba16fTex(rd, size);
-		_histMeta0 = CreateRgba16fTex(rd, size);
-		_histMeta1 = CreateRgba16fTex(rd, size);
-		_texSize = size;
-		_hasPrevFrame = false;
+	void EnsureTargets(RenderSceneBuffersRD buffers, Vector2I size)
+	{
+		if (_resetViews) { _views.Clear(); _resetViews = false; }
+		ulong key = buffers.GetInstanceId();
+		if (!_views.TryGetValue(key, out var vs))
+		{
+			vs = new ViewState();
+			_views[key] = vs;
+		}
+		_vs = vs;
+		vs.LastFrame = _frame;
+
+		// The textures live in the viewport's own buffers, so Godot frees them when it resizes or goes away.
+		if (vs.Size != size || !buffers.HasTexture(TargetContext, TargetNames[0]))
+		{
+			buffers.ClearContext(TargetContext);
+			using var fmt = new RDTextureFormat
+			{
+				Format = RenderingDevice.DataFormat.R16G16B16A16Sfloat,
+				Width = (uint)size.X,
+				Height = (uint)size.Y,
+				Depth = 1,
+				ArrayLayers = 1,
+				Mipmaps = 1,
+				TextureType = RenderingDevice.TextureType.Type2D,
+				UsageBits = RenderingDevice.TextureUsageBits.StorageBit
+					| RenderingDevice.TextureUsageBits.SamplingBit
+					| RenderingDevice.TextureUsageBits.CanUpdateBit
+					| RenderingDevice.TextureUsageBits.CanCopyFromBit,
+			};
+			using var view = new RDTextureView();
+			foreach (var name in TargetNames)
+				buffers.CreateTextureFromFormat(TargetContext, name, fmt, view, true);
+			vs.Size = size;
+			vs.HasPrev = false;
+		}
+
+		_rtTexA = buffers.GetTexture(TargetContext, TargetNames[0]);
+		_rtTexB = buffers.GetTexture(TargetContext, TargetNames[1]);
+		_rtGiA = buffers.GetTexture(TargetContext, TargetNames[2]);
+		_rtGiB = buffers.GetTexture(TargetContext, TargetNames[3]);
+		_histRt0 = buffers.GetTexture(TargetContext, TargetNames[4]);
+		_histRt1 = buffers.GetTexture(TargetContext, TargetNames[5]);
+		_histGi0 = buffers.GetTexture(TargetContext, TargetNames[6]);
+		_histGi1 = buffers.GetTexture(TargetContext, TargetNames[7]);
+		_histMeta0 = buffers.GetTexture(TargetContext, TargetNames[8]);
+		_histMeta1 = buffers.GetTexture(TargetContext, TargetNames[9]);
+		_hasPrevFrame = vs.HasPrev;
+		_histParity = vs.Parity;
+		_prevViewProj = vs.PrevViewProj;
+
+		// Forget viewports that stopped rendering (closed previews, freed SubViewports).
+		if ((_frame & 255) == 0 && _views.Count > 1)
+		{
+			List<ulong> stale = null;
+			foreach (var kv in _views)
+				if (_frame - kv.Value.LastFrame > 600) (stale ??= new()).Add(kv.Key);
+			if (stale != null) foreach (var k in stale) _views.Remove(k);
+		}
 	}
 
 	static byte[] StructArrayToBytes<T>(T[] arr) where T : struct
@@ -2043,6 +2119,7 @@ void main() {
 		{
 			LastFrameActive = false;
 			_hasPrevFrame = false;
+			_resetViews = true;
 			return;
 		}
 
@@ -2107,7 +2184,7 @@ void main() {
 		var nrTex = buffers.GetTexture("forward_clustered", "normal_roughness");
 		if (!nrTex.IsValid) return;
 
-		EnsureTargets(rd, rtSize);
+		EnsureTargets(buffers, rtSize);
 		SyncBuffers(rd, snap);
 		if (!_matAtlasTex.IsValid) return;
 
@@ -2150,6 +2227,9 @@ void main() {
 			var proj = sd.GetViewProjection(view);
 			var invProj = proj.Inverse();
 			var curViewProj = proj * new Projection(invCamXf);
+
+			bool profiling = ProfileGpu && view == 0 && _vs.Size.X * _vs.Size.Y >= _profileMaxPixels;
+			if (profiling) { _profileMaxPixels = _vs.Size.X * _vs.Size.Y; rd.CaptureTimestamp(ProfStamp[0]); }
 
 			// -----------------------------------------------------------------
 			// PASS 1: Stratified Ordered-BVH Ray Trace at rtSize
@@ -2207,7 +2287,7 @@ void main() {
 			_uboFloats[111] = ReflectionBounceDecay;
 			_uboFloats[112] = effRtgi ? GiStrength : 0f;
 			_uboFloats[113] = ShadowMinRayDistance;
-			_uboFloats[114] = 0f;
+			_uboFloats[114] = Math.Clamp(GiFullBouncePaths, 1, 12);
 			_uboFloats[115] = 0f;
 
 			var traceUniforms = new Godot.Collections.Array<RDUniform>();
@@ -2304,6 +2384,8 @@ void main() {
 				rd.ComputeListEnd();
 			}
 
+			if (profiling) rd.CaptureTimestamp(ProfStamp[1]);
+
 			// -----------------------------------------------------------------
 			// PASS 2: SVGF Temporal Reprojection + Firefly Rejection at rtSize
 			// -----------------------------------------------------------------
@@ -2380,7 +2462,12 @@ void main() {
 				_prevViewProj = curViewProj;
 				_hasPrevFrame = true;
 				_histParity ^= 1;
+				_vs.PrevViewProj = curViewProj;
+				_vs.HasPrev = true;
+				_vs.Parity = _histParity;
 			}
+
+			if (profiling) rd.CaptureTimestamp(ProfStamp[2]);
 
 			// -----------------------------------------------------------------
 			// PASS 3A: Fast 13-Tap SVGF À-Trous Denoiser at rtSize
@@ -2421,6 +2508,8 @@ void main() {
 				}
 			}
 
+			if (profiling) rd.CaptureTimestamp(ProfStamp[3]);
+
 			// -----------------------------------------------------------------
 			// PASS 3B: Edge-Aware Joint Bilateral Upsample + Composite at fullSize
 			// -----------------------------------------------------------------
@@ -2428,7 +2517,48 @@ void main() {
 			{
 				RunUpsampleComposite(rd, colorImage, finalRt, finalGi, depthTex, nrTex, invProj, fullSize, rtSize, fullGx, fullGy, activeDebug, compSh, compAo, compGi, snap);
 			}
+			if (profiling) rd.CaptureTimestamp(ProfStamp[4]);
 		}
+		if (ProfileGpu) ReadGpuProfile(rd);
+	}
+
+	static readonly string[] ProfStamp = { "RTFX begin", "RTFX trace", "RTFX temporal", "RTFX denoise", "RTFX end" };
+	static readonly string[] ProfLabel = { "trace", "temporal", "denoise", "upsample+composite" };
+	readonly double[] _profAccum = new double[4];
+	int _profSamples;
+	int _profileMaxPixels;
+	ulong _profLastPrintMs;
+
+	// Timestamps read here are the ones captured on an earlier frame that the GPU has finished.
+	void ReadGpuProfile(RenderingDevice rd)
+	{
+		uint count = rd.GetCapturedTimestampsCount();
+		var t = new ulong[5];
+		int found = 0;
+		for (uint i = 0; i < count && found < 5; i++)
+		{
+			if (rd.GetCapturedTimestampName(i) == ProfStamp[found])
+				t[found++] = rd.GetCapturedTimestampGpuTime(i);
+		}
+		if (found == 5)
+		{
+			for (int k = 0; k < 4; k++) _profAccum[k] += (t[k + 1] - t[k]) / 1e6;
+			_profSamples++;
+		}
+		ulong now = Time.GetTicksMsec();
+		if (now - _profLastPrintMs < 2000) return;
+		_profLastPrintMs = now;
+		if (_profSamples > 0)
+		{
+			var sb = new System.Text.StringBuilder($"[RayTracedEffects] GPU ms (avg of {_profSamples} frames, {_vs?.Size.X}x{_vs?.Size.Y} rt):");
+			double total = 0;
+			for (int k = 0; k < 4; k++) { double ms = _profAccum[k] / _profSamples; total += ms; sb.Append($" {ProfLabel[k]} {ms:0.000}"); }
+			sb.Append($" | total {total:0.000}");
+			GD.Print(sb.ToString());
+		}
+		Array.Clear(_profAccum);
+		_profSamples = 0;
+		_profileMaxPixels = 0;
 	}
 
 	void RunDenoisePass(RenderingDevice rd, Rid colorImage, Rid srcRt, Rid dstRt, Rid srcGi, Rid dstGi, Rid nrTex, Vector2I size, uint gx, uint gy, int stepPx, bool isFinal, DebugMode activeDebug, float compSh, float compAo, float compGi, in RayTraceScene.Snapshot snap)
